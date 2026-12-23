@@ -70,6 +70,12 @@ const TEMPLATES = {
     channelId: "deliveries",
     type: "delivery",
   }),
+  DELIVERY_RIDER_SEARCH_DELAYED: () => ({
+    title: "Still Finding You a Rider",
+    body: "It's taking a little longer than usual to find a rider for your delivery. We're still looking and will notify you the moment one accepts.",
+    channelId: "deliveries",
+    type: "delivery",
+  }),
 
   // Seller (Vendor) Notifications
   NEW_ORDER_VENDOR: () => ({

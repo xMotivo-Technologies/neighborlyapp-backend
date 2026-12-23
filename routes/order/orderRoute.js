@@ -1,5 +1,6 @@
 const express = require("express");
 const { authToken, isVendor } = require("../../middleware/auth");
+const { routeCalculationLimiter } = require("../../middleware/rateLimit");
 const {
   createOrder,
   verifyPayment,
@@ -13,7 +14,7 @@ const {
 
 const router = express.Router();
 
-router.post("/orders", authToken, createOrder);
+router.post("/orders", authToken, routeCalculationLimiter, createOrder);
 router.get("/orders", authToken, getMyOrders);
 router.get("/vendor/orders", authToken, isVendor, getVendorOrders);
 router.get("/orders/group/:orderGroup", authToken, getOrderGroup);

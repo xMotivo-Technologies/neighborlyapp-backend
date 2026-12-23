@@ -77,6 +77,12 @@ const DeliverySchema = new Schema(
     // autoConfirmStaleDeliveries; cleared once a retry succeeds. Lets a
     // sweep find and retry deliveries that were confirmed but never paid out.
     riderPayoutError: { type: String },
+    // Set by sweepUnclaimedDeliveries once each stage fires, so a delivery
+    // still stuck at "pending" with no rider never gets re-broadcast or
+    // re-alerted more than once. unclaimedEscalatedAt also doubles as the
+    // "flag for admin attention" marker — see GET /admin/deliveries?stuck=true.
+    unclaimedRebroadcastAt: { type: Date },
+    unclaimedEscalatedAt: { type: Date },
   },
   { timestamps: true },
 );

@@ -54,6 +54,12 @@ const OrderSchema = new Schema(
     totalAmount: { type: Number, required: true, min: 0 },
     deliveryFee: { type: Number, required: true, min: 0 },
     deliveryDistanceKm: { type: Number, required: true, min: 0 },
+    // Real driving ETA from Google's Routes API when it was available at
+    // checkout, otherwise the flat-speed estimate from deliveryDistanceKm —
+    // see getDeliveryDistance in utils/geo.js. Not required/not defaulted
+    // here since it's optional — older orders created before this field
+    // existed simply won't have it.
+    deliveryDurationMinutes: { type: Number, min: 0 },
     currency: { type: String, default: "NGN" },
 
     // Neighborly's cut of the item subtotal (not the delivery fee), snapshotted

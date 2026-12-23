@@ -65,6 +65,8 @@ app.use("/api/admin", require("./routes/admin/dashboardRoute"));
 app.use("/api/admin", require("./routes/admin/userRoute"));
 app.use("/api/admin", require("./routes/admin/productRoute"));
 app.use("/api/admin", require("./routes/admin/notificationRoute"));
+app.use("/api/admin", require("./routes/admin/orderRoute"));
+app.use("/api/admin", require("./routes/admin/deliveryRoute"));
 
 
 // Test route
@@ -72,6 +74,18 @@ app.get("/", (req, res) => {
   res.json({
     message: "Server is working",
   });
+});
+
+// Catch-all error handler — Express 5 forwards any synchronous throw or
+// rejected promise from an async route handler here automatically. Without
+// this, Express's own default handler sends the client a full stack trace
+// (including internal server file paths) unless NODE_ENV happens to be set
+// to "production" on the host. This makes that leak impossible regardless
+// of whether that env var is actually configured correctly on deploy.
+app.use((err, req, res, next) => {
+  console.error("Unhandled error:", err);
+  if (res.headersSent) return next(err);
+  res.status(500).json({ message: "Server error" });
 });
 
 // Run server. A plain http.Server wraps the express app so Socket.io can
@@ -116,6 +130,27 @@ if (process.env.DELIVERY_SETTLEMENT_CRON !== "false") {
       );
     } catch (cronError) {
       console.error("Delivery settlement cron job error:", cronError);
+    }
+  });
+}
+
+// Unclaimed delivery sweep (runs every 5 minutes — this is time-sensitive
+// in a way the daily settlement sweep above isn't): re-broadcasts to riders
+// with a wider radius after 10 minutes with no acceptance, and alerts the
+// buyer + flags it for admin attention after 30 minutes. See
+// sweepUnclaimedDeliveries in controller/delivery/deliveryController.js.
+if (process.env.UNCLAIMED_DELIVERY_SWEEP_CRON !== "false") {
+  const cron = require("node-cron");
+  const { sweepUnclaimedDeliveries } = require("./controller/delivery/deliveryController");
+
+  cron.schedule("*/5 * * * *", async () => {
+    try {
+      const { rebroadcast, alerted } = await sweepUnclaimedDeliveries();
+      if (rebroadcast > 0 || alerted > 0) {
+        console.log(`Unclaimed delivery sweep: rebroadcast ${rebroadcast}, alerted ${alerted}`);
+      }
+    } catch (cronError) {
+      console.error("Unclaimed delivery sweep cron job error:", cronError);
     }
   });
 }

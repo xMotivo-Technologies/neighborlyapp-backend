@@ -3,6 +3,11 @@ const bcrypt = require("bcrypt");
 
 const handleRegister = async (req, res) => {
   const { email, password, firstName, lastName } = req.body;
+
+  if (!email || !password || !firstName || !lastName) {
+    return res.status(400).json({ message: "email, password, firstName and lastName are required" });
+  }
+
   // "" (a blank form field) must be treated the same as omitting the field
   // entirely — phoneNumber's unique index is sparse, which only excludes
   // documents where the field is truly missing, not ones storing "". Two

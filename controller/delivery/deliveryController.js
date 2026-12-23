@@ -3,16 +3,24 @@ const DeliveryModel = require("../../models/Delivery");
 const OrderModel = require("../../models/Order");
 const ProductModel = require("../../models/Products");
 const RiderModel = require("../../models/Rider");
-const { haversineDistanceKm, estimateDeliveryFee, estimateDurationMinutes } = require("../../utils/geo");
+const { estimateDeliveryFee, estimateDurationMinutes, getQuotedDeliveryDistance } = require("../../utils/geo");
 const { applyWalletEntry } = require("../../utils/walletLedger");
 const { applyVendorWalletEntry } = require("../../utils/vendorWalletLedger");
 const { getPlatformSettings } = require("../../utils/platformSettings");
-const { notify, TEMPLATES } = require("../../services/notificationService");
+const { notify, broadcastToRiders, TEMPLATES } = require("../../services/notificationService");
+const { sendTemplateMail } = require("../../utils/emails/sendTemplateMail");
+const riderSearchDelayedMail = require("../../utils/emails/riderSearchDelayedMail");
 
 const RIDER_SETTABLE_STATUSES = ["picked_up", "in_transit", "delivered"];
 // A buyer who never taps confirm would otherwise block the rider/vendor from
 // ever getting paid — autoConfirmStaleDeliveries sweeps past this deadline.
 const AUTO_CONFIRM_AFTER_DAYS = 3;
+// Thresholds for sweepUnclaimedDeliveries — see that function below.
+const REBROADCAST_AFTER_MINUTES = 10;
+const BUYER_ALERT_AFTER_MINUTES = 30;
+// Wider than the original 15km broadcast in utils/orderPayment.js — the
+// first, narrower attempt already failed to turn up a rider.
+const REBROADCAST_RADIUS_KM = 30;
 
 // Called from the order controller once payment is verified. Distance/fee are
 // NOT recomputed here — they're taken from the order's own snapshot, which is
@@ -49,7 +57,10 @@ const createDeliveryForOrder = async (order) => {
     dropoffCoords: order.deliveryCoords,
     distanceKm: order.deliveryDistanceKm,
     fee: order.deliveryFee,
-    estimatedDurationMinutes: estimateDurationMinutes(order.deliveryDistanceKm),
+    // Prefer the real ETA snapshotted at checkout (see getDeliveryDistance);
+    // older orders created before that field existed fall back to the
+    // flat-speed estimate from the distance alone.
+    estimatedDurationMinutes: order.deliveryDurationMinutes ?? estimateDurationMinutes(order.deliveryDistanceKm),
     platformCommissionPercent: deliveryCommissionPercent,
     platformDeliveryCommission,
     riderEarning,
@@ -83,12 +94,16 @@ const estimateDelivery = async (req, res) => {
     }
 
     const [pickupLng, pickupLat] = product.locationCoords.coordinates;
-    const distanceKm = haversineDistanceKm({ lat: pickupLat, lng: pickupLng }, { lat: parsedLat, lng: parsedLng });
+    const { distanceKm, durationMinutes } = await getQuotedDeliveryDistance(
+      product._id,
+      { lat: pickupLat, lng: pickupLng },
+      { lat: parsedLat, lng: parsedLng },
+    );
 
     return res.status(200).json({
       distanceKm: Math.round(distanceKm * 100) / 100,
       fee: estimateDeliveryFee(distanceKm),
-      estimatedDurationMinutes: estimateDurationMinutes(distanceKm),
+      estimatedDurationMinutes: durationMinutes,
     });
   } catch (error) {
     console.error("Estimate delivery error:", error);
@@ -466,6 +481,76 @@ const retryFailedDeliveryPayouts = async () => {
   return { riderRetries: deliveriesToRetry.length, vendorRetries: ordersToRetry.length };
 };
 
+// Cron fallback (see index.js) for a delivery nobody has accepted. Runs
+// frequently (every 5 minutes) since "no rider is coming" is time-sensitive
+// in a way the daily sweeps above aren't. Two independent stages, each
+// gated by its own timestamp so neither ever fires twice for the same
+// delivery:
+//
+//  - 10 minutes unclaimed: re-broadcast to riders with a wider radius than
+//    the original attempt (utils/orderPayment.js only tries 15km once).
+//  - 30 minutes unclaimed: tell the buyer directly (push + email) that
+//    we're still looking, and flag it (unclaimedEscalatedAt) so an admin
+//    can find it via GET /admin/deliveries?stuck=true and, if it never
+//    resolves, cancel + refund it themselves.
+//
+// Deliberately does NOT auto-cancel/refund at any point — that's judgment
+// call best left to a human once it's visible to them, not a cron job.
+const sweepUnclaimedDeliveries = async () => {
+  const now = Date.now();
+  const rebroadcastCutoff = new Date(now - REBROADCAST_AFTER_MINUTES * 60 * 1000);
+  const alertCutoff = new Date(now - BUYER_ALERT_AFTER_MINUTES * 60 * 1000);
+
+  const toRebroadcast = await DeliveryModel.find({
+    status: "pending",
+    rider: null,
+    createdAt: { $lte: rebroadcastCutoff },
+    unclaimedRebroadcastAt: null,
+  });
+
+  for (const delivery of toRebroadcast) {
+    try {
+      if (delivery.pickupCoords?.coordinates) {
+        broadcastToRiders({
+          pickupCoords: delivery.pickupCoords.coordinates,
+          radiusKm: REBROADCAST_RADIUS_KM,
+          template: TEMPLATES.DELIVERY_AVAILABLE_RIDER(),
+          data: { deliveryId: delivery._id.toString(), orderId: delivery.order.toString(), audience: "rider" },
+        });
+      }
+      delivery.unclaimedRebroadcastAt = new Date();
+      await delivery.save();
+    } catch (error) {
+      console.error(`Rebroadcast error for delivery ${delivery._id}:`, error);
+    }
+  }
+
+  const toAlert = await DeliveryModel.find({
+    status: "pending",
+    rider: null,
+    createdAt: { $lte: alertCutoff },
+    unclaimedEscalatedAt: null,
+  });
+
+  for (const delivery of toAlert) {
+    try {
+      delivery.unclaimedEscalatedAt = new Date();
+      await delivery.save();
+
+      notify({
+        recipientId: delivery.buyer,
+        template: TEMPLATES.DELIVERY_RIDER_SEARCH_DELAYED(),
+        data: { deliveryId: delivery._id.toString(), orderId: delivery.order.toString(), audience: "buyer" },
+      });
+      sendTemplateMail({ recipientId: delivery.buyer, mailFn: riderSearchDelayedMail });
+    } catch (error) {
+      console.error(`Buyer-alert error for delivery ${delivery._id}:`, error);
+    }
+  }
+
+  return { rebroadcast: toRebroadcast.length, alerted: toAlert.length };
+};
+
 const getDeliveryTracking = async (req, res) => {
   const { id } = req.params;
 
@@ -517,4 +602,5 @@ module.exports = {
   getDeliveryTracking,
   autoConfirmStaleDeliveries,
   retryFailedDeliveryPayouts,
+  sweepUnclaimedDeliveries,
 };

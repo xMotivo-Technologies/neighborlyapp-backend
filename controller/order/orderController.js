@@ -3,7 +3,7 @@ const OrderModel = require("../../models/Order");
 const ProductModel = require("../../models/Products");
 const { getPagination, buildPaginationMeta } = require("../../utils/pagination");
 const { initializeTransaction, verifyTransaction, createRefund } = require("../../utils/paystack");
-const { haversineDistanceKm, estimateDeliveryFee } = require("../../utils/geo");
+const { estimateDeliveryFee, getQuotedDeliveryDistance } = require("../../utils/geo");
 const DeliveryModel = require("../../models/Delivery");
 const { createDeliveryForOrder } = require("../delivery/deliveryController");
 const { getPlatformSettings } = require("../../utils/platformSettings");
@@ -12,6 +12,7 @@ const { notify, TEMPLATES } = require("../../services/notificationService");
 
 const VENDOR_SETTABLE_STATUSES = ["processing", "shipped", "completed", "cancelled"];
 const CANCELLABLE_STATUSES = ["pending_payment", "paid", "processing"];
+const MAX_ITEM_QUANTITY = 100;
 
 const generatePaymentReference = () => `order_${Date.now()}_${crypto.randomBytes(8).toString("hex")}`;
 const generateOrderGroup = () => `grp_${Date.now()}_${crypto.randomBytes(8).toString("hex")}`;
@@ -33,8 +34,20 @@ const groupItemsByVendor = async (items) => {
       throw new OrderValidationError(404, `Product ${item.productId} not found`);
     }
 
-    const parsedQuantity = Number.isInteger(item.quantity) ? item.quantity : parseInt(item.quantity, 10);
-    const quantity = Number.isInteger(parsedQuantity) && parsedQuantity > 0 ? parsedQuantity : 1;
+    // Invalid/out-of-range quantity is rejected outright rather than
+    // silently coerced to 1 — a buyer should never be charged for a
+    // different quantity than what they actually sent.
+    let quantity = 1;
+    if (item.quantity !== undefined) {
+      const parsedQuantity = Number(item.quantity);
+      if (!Number.isInteger(parsedQuantity) || parsedQuantity < 1 || parsedQuantity > MAX_ITEM_QUANTITY) {
+        throw new OrderValidationError(
+          400,
+          `Quantity for "${product.name}" must be a whole number between 1 and ${MAX_ITEM_QUANTITY}`,
+        );
+      }
+      quantity = parsedQuantity;
+    }
 
     const vendorId = product.vendor.toString();
     if (!groupsByVendor.has(vendorId)) {
@@ -140,7 +153,8 @@ const createOrder = async (req, res) => {
       // first item's location is used for the whole vendor group's delivery
       // distance/fee.
       const [pickupLng, pickupLat] = vendorItems[0].product.locationCoords.coordinates;
-      const deliveryDistanceKm = haversineDistanceKm(
+      const { distanceKm: deliveryDistanceKm, durationMinutes: deliveryDurationMinutes } = await getQuotedDeliveryDistance(
+        vendorItems[0].product._id,
         { lat: pickupLat, lng: pickupLng },
         { lat: parsedLat, lng: parsedLng },
       );
@@ -167,6 +181,7 @@ const createOrder = async (req, res) => {
         totalAmount,
         deliveryFee,
         deliveryDistanceKm,
+        deliveryDurationMinutes,
         platformCommissionPercent: productCommissionPercent,
         platformCommissionAmount,
         vendorEarning,
@@ -427,6 +442,40 @@ const updateOrderStatus = async (req, res) => {
 };
 
 // Buyer cancels their own order, only while it is still cancellable.
+// Shared by the buyer's own cancelOrder and the admin override
+// (controller/admin/orderModeration.js) — cancels the order, refunds the
+// payment if it had succeeded, cancels any dangling pending/accepted
+// delivery, and notifies both sides. Mutates and saves the order itself;
+// callers are responsible for their own authorization/status checks first.
+const performOrderCancellation = async (order, { reason } = {}) => {
+  order.status = "cancelled";
+  order.cancelledAt = new Date();
+  if (reason) order.cancelReason = reason;
+  await refundOrderPayment(order);
+  await order.save();
+
+  await DeliveryModel.findOneAndUpdate(
+    { order: order._id, status: { $in: ["pending", "accepted"] } },
+    { status: "cancelled" }
+  );
+
+  // Notify Buyer
+  notify({
+    recipientId: order.buyer,
+    template: TEMPLATES.ORDER_CANCELLED_BUYER(),
+    data: { orderId: order._id.toString(), audience: "buyer" },
+  });
+
+  // Notify Vendor
+  notify({
+    recipientId: order.vendor,
+    template: TEMPLATES.ORDER_CANCELLED_VENDOR(),
+    data: { orderId: order._id.toString(), audience: "vendor" },
+  });
+
+  return order;
+};
+
 const cancelOrder = async (req, res) => {
   const { id } = req.params;
   const { reason } = req.body;
@@ -446,30 +495,7 @@ const cancelOrder = async (req, res) => {
       return res.status(400).json({ message: `Order can no longer be cancelled (status: ${order.status})` });
     }
 
-    order.status = "cancelled";
-    order.cancelledAt = new Date();
-    if (reason) order.cancelReason = reason;
-    await refundOrderPayment(order);
-    await order.save();
-
-    await DeliveryModel.findOneAndUpdate(
-      { order: order._id, status: { $in: ["pending", "accepted"] } },
-      { status: "cancelled" }
-    );
-
-    // Notify Buyer
-    notify({
-      recipientId: order.buyer,
-      template: TEMPLATES.ORDER_CANCELLED_BUYER(),
-      data: { orderId: order._id.toString(), audience: "buyer" },
-    });
-
-    // Notify Vendor
-    notify({
-      recipientId: order.vendor,
-      template: TEMPLATES.ORDER_CANCELLED_VENDOR(),
-      data: { orderId: order._id.toString(), audience: "vendor" },
-    });
+    await performOrderCancellation(order, { reason });
 
     return res.status(200).json({ message: "Order cancelled", order });
 
@@ -488,4 +514,7 @@ module.exports = {
   getOrderById,
   updateOrderStatus,
   cancelOrder,
+  // Exported for controller/admin/orderModeration.js's admin override cancel.
+  CANCELLABLE_STATUSES,
+  performOrderCancellation,
 };

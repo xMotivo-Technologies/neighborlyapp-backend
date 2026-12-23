@@ -69,6 +69,19 @@ const globalLimiter = rateLimit({
   message: { message: "Too many requests, please try again later" },
 });
 
+// POST /orders and POST /deliveries/estimate both call Google's Routes API
+// (and /orders also calls Paystack) — real per-request cost. The global
+// limiter alone (100/minute) is far too loose to meaningfully cap a single
+// user running up third-party API spend, so these get their own tighter cap.
+const routeCalculationLimiter = rateLimit({
+  windowMs: minutes(15),
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: getUserOrIpKey,
+  message: { message: "Too many requests, please try again in a few minutes" },
+});
+
 module.exports = {
   loginLimiter,
   refreshLimiter,
@@ -76,4 +89,5 @@ module.exports = {
   passwordResetRequestLimiter,
   deleteAccountRequestLimiter,
   globalLimiter,
+  routeCalculationLimiter,
 };
